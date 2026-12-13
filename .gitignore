@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+_probe/
+*.mp4
+*.part.mp4
+_state.json
+_logs/
