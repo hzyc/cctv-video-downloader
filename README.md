@@ -9,11 +9,11 @@
 ```
 页面 var guid = "6f853353bc414262b6a77fc673477462"
   → https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?pid=<guid>
-  → hls_url (is_protected=0)
+  → manifest.hls_enc_url 主清单中选最高码率档（2000 = 1280x720，is_protected=0）
   → ffmpeg -i <hls_url> -c copy -bsf:a aac_adtstoasc -movflags +faststart out.mp4
 ```
 
-实测 89 条节目（36.4 小时、6.91 GB）4 并发约 11 分钟，零失败。
+**画质**：接口 `hls_url` 只返回 480×270（450 档），完整档位（450/850/1200/2000，最高 1280×720）在 `manifest.hls_enc_url`。脚本默认自动选最高档，可用 `--quality` 指定。实测 89 条 450 档（36.4 小时、6.91 GB）4 并发约 11 分钟，零失败。
 
 ## 安装
 
@@ -27,11 +27,13 @@
 
 ## 用法
 
-一键：
+一键（默认最高码率 1280×720）：
 
 ```bash
 python "<SKILL>/scripts/cctv_dl.py" run "<清单.tsv>" --out "<输出目录>"
 ```
+
+指定画质：`--quality auto|450|850|1200|2000|270p|360p|720p`（450 档约 450 kbps / 480×270；2000 档约 2 Mbps / 1280×720）。
 
 分步：
 

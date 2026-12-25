@@ -30,11 +30,19 @@ agent_created: true
 
 脚本位于本 skill 的 `scripts/cctv_dl.py`。以下 `<SKILL>` 指该 skill 目录的绝对路径。
 
-一键完成（探测 → 下载 → 校验）：
+一键完成（探测 → 下载 → 校验，默认自动选最高码率 1280×720）：
 
 ```bash
 python "<SKILL>/scripts/cctv_dl.py" run "<清单.tsv>" --out "<输出目录>"
 ```
+
+指定画质档位（可选 `auto` / `450` / `850` / `1200` / `2000` / `270p` / `360p` / `720p`）：
+
+```bash
+python "<SKILL>/scripts/cctv_dl.py" run "<清单.tsv>" --out "<输出目录>" --quality 850
+```
+
+> 画质说明：接口 `hls_url` 只给 480×270（450 档），脚本默认改从 `manifest.hls_enc_url` 的多码率主清单选最高档 1280×720（2000 档）。若需小体积可显式 `--quality 450`。
 
 小批量验证（先跑通再全量）：
 
@@ -74,6 +82,7 @@ python "<SKILL>/scripts/cctv_dl.py" run "https://tv.cctv.com/2025/01/04/VIDEU4IY
 ## 处理原则
 
 - 先探测再下载，不要跳过探测直接调 ffmpeg。URL 中的 `VIDE...` 不是接口 pid，必须用页面里的 32 位 GUID。
+- 默认取最高码率档（720p）；`probe.json` 的 `hls_quality` 记录选中档位，`hls_url_orig` 保留原始 450 档地址便于回溯。
 - 遇到 `is_protected=1` 或探测失败条目，保留记录并明确报告，不要静默丢弃。
 - 清单标题与接口标题不一致时，以日期和主标题核对；清单带子标题后缀属正常情况，输出文件名保留清单标题。
 - 素材仅限教学研究自用，不得分发或商用。

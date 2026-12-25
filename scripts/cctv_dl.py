@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin
 
 GUID_RE = re.compile(r'var\s+guid\s*=\s*["\']([0-9a-fA-F]{32})["\']')
 GUID_ANY_RE = re.compile(r'guid\s*[=:]\s*["\']([0-9a-fA-F]{32})["\']')
@@ -109,10 +110,56 @@ def parse_input(path):
     return out
 
 
-def probe_one(row):
+QUALITY_ALIASES = {"270p": "450", "360p": "850", "720p": "2000"}
+
+
+def pick_hls(d, quality="auto"):
+    """从接口返回的 HLS 主清单中选择指定码率档位。
+
+    关键坑：d['hls_url'] 指向网宿 CDN 的 main.m3u8，实测只列 450 档
+    （480x270 / 460800 bps）；真正完整的多码率清单在
+    manifest.hls_enc_url / manifest.hls_h5e_url（450/850/1200/2000，
+    最高 1280x720）。is_protected=0 时 enc 流为明文，可直接 -c copy 封装。
+    """
+    target = QUALITY_ALIASES.get(str(quality).lower(), str(quality).lower())
+    manifest = d.get("manifest") or {}
+    master = manifest.get("hls_enc_url") or manifest.get("hls_h5e_url") or ""
+    if master:
+        try:
+            txt = fetch(master, timeout=15).decode("utf-8", "ignore")
+            items = re.findall(r"#EXT-X-STREAM-INF:([^\n]+)\n([^\n]+)", txt)
+            variants = []
+            for header, rel in items:
+                rel = rel.strip()
+                if not rel:
+                    continue
+                bw_m = re.search(r"BANDWIDTH=(\d+)", header)
+                res_m = re.search(r"RESOLUTION=(\d+x\d+)", header)
+                variants.append({
+                    "bw": int(bw_m.group(1)) if bw_m else 0,
+                    "res": res_m.group(1) if res_m else "",
+                    "url": urljoin(master, rel),
+                    "header": header.strip(),
+                })
+            if variants:
+                if target in ("auto", "", "best", "max"):
+                    chosen = max(variants, key=lambda x: x["bw"])
+                else:
+                    # 支持 450/850/1200/2000 等码率关键字（kbps*1000）
+                    want = int(target) * 1000 if target.isdigit() else 0
+                    exact = [v for v in variants if want and abs(v["bw"] - want) < 50000]
+                    chosen = min(exact or variants, key=lambda v: abs(v["bw"] - want))
+                return chosen["url"], chosen["header"], "manifest"
+        except Exception:
+            pass
+    return d.get("hls_url", ""), "fallback:hls_url", "hls_url"
+
+
+def probe_one(row, quality="auto"):
     rec = dict(row)
     rec.update({"guid": "", "api_title": "", "duration": 0.0,
-                "is_protected": "", "hls_url": "", "manifest": {},
+                "is_protected": "", "hls_url": "", "hls_url_orig": "",
+                "hls_quality": "", "hls_source": "", "manifest": {},
                 "ok": False, "error": ""})
     try:
         html = fetch(row["URL"]).decode("utf-8", "ignore")
@@ -130,8 +177,12 @@ def probe_one(row):
         rec["api_title"] = d.get("title", "")
         rec["duration"] = float(v.get("totalLength") or 0)
         rec["is_protected"] = str(d.get("is_protected", "0"))
-        rec["hls_url"] = d.get("hls_url", "")
+        rec["hls_url_orig"] = d.get("hls_url", "")
         rec["manifest"] = d.get("manifest", {})
+        best, quality_info, source = pick_hls(d, quality)
+        rec["hls_url"] = best
+        rec["hls_quality"] = quality_info
+        rec["hls_source"] = source
         rec["ok"] = bool(rec["hls_url"])
         if not rec["ok"]:
             rec["error"] = "NO_HLS_URL"
@@ -145,13 +196,14 @@ def cmd_probe(args):
     log("targets: %d" % len(rows))
     results = []
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
-        futs = [ex.submit(probe_one, r) for r in rows]
+        futs = [ex.submit(probe_one, r, args.quality) for r in rows]
         for i, f in enumerate(as_completed(futs), 1):
             rec = f.result()
             results.append(rec)
-            log("[%d/%d] %s ok=%s protected=%s dur=%.0fs %s" %
+            q = re.search(r"RESOLUTION=(\d+x\d+)", rec.get("hls_quality", ""))
+            log("[%d/%d] %s ok=%s protected=%s dur=%.0fs %s %s" %
                 (i, len(rows), rec["编号"], rec["ok"], rec.get("is_protected", "?"),
-                 rec.get("duration", 0), rec["error"]))
+                 rec.get("duration", 0), q.group(1) if q else "", rec["error"]))
     order = {r["编号"]: i for i, r in enumerate(rows)}
     results.sort(key=lambda r: order.get(r["编号"], 999))
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
@@ -267,6 +319,8 @@ def cmd_verify(args):
             status = "duration_mismatch"
         report.append({"编号": rec["编号"], "标题": rec.get("标题", ""),
                        "栏目": rec.get("栏目", ""), "URL": rec["URL"], "状态": status,
+                       "画质": re.search(r"RESOLUTION=(\d+x\d+)", rec.get("hls_quality", "")).group(1)
+                                if re.search(r"RESOLUTION=(\d+x\d+)", rec.get("hls_quality", "")) else "",
                        "时长秒": round(duration, 1), "期望秒": round(expect, 1),
                        "大小MB": round(size / 1048576, 1),
                        "输出路径": path if duration else ""})
@@ -295,7 +349,8 @@ def cmd_verify(args):
 
 def cmd_run(args):
     probe_path = os.path.join(args.out, "probe.json")
-    ns = argparse.Namespace(input=args.input, out=probe_path, workers=args.workers)
+    ns = argparse.Namespace(input=args.input, out=probe_path, workers=args.workers,
+                            quality=args.quality)
     cmd_probe(ns)
     ns = argparse.Namespace(probe=probe_path, out=args.out, workers=args.workers,
                             ffmpeg=args.ffmpeg, retries=args.retries,
@@ -313,6 +368,8 @@ def main():
     p.add_argument("input")
     p.add_argument("--out", default="probe.json")
     p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--quality", default="auto",
+                   help="auto(默认最高 720p) / 450 / 850 / 1200 / 2000 / 270p / 360p / 720p")
     p.set_defaults(func=cmd_probe)
 
     p = sub.add_parser("download", help="probe.json -> MP4")
@@ -340,6 +397,8 @@ def main():
     p.add_argument("--ffmpeg", default=None)
     p.add_argument("--ffprobe", default=None)
     p.add_argument("--only", default=None)
+    p.add_argument("--quality", default="auto",
+                   help="auto(默认最高 720p) / 450 / 850 / 1200 / 2000 / 270p / 360p / 720p")
     p.set_defaults(func=cmd_run)
 
     args = ap.parse_args()
